@@ -1,0 +1,417 @@
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <ESP32Servo.h>
+#include <AiEsp32RotaryEncoder.h>
+#include <OneButton.h>
+#include <RTClib.h>
+
+#define ENCODER_CLK 32
+#define ENCODER_DT  33
+#define ENCODER_SW	25
+#define LIMIT_SWITCH 13
+#define DISPENSE_BUTTON 17
+#define SERVO_PIN	18
+#define BUZZER_PIN	27
+#define BATTERY_PIN 34
+
+// Hardware Objects 
+Adafruit_SSD1306 display(128, 64, &Wire, -1);
+AiEsp32RotaryEncoder rotaryEncoder = AiEsp32RotaryEncoder(ENCODER_CLK, ENCODER_DT, ENCODER_SW,-1,4);
+OneButton btn(ENCODER_SW, true);
+Servo guardServo;
+RTC_DS1307 rtc; 
+
+//Status flags 
+bool RTCfine = false;
+bool displayOK = false;
+
+// Servo status 
+int pos = 0;
+bool lastBtnState = HIGH;
+
+//--------------------------------------------------------//
+
+enum State{MAIN, SET_MIN, SET_HOUR, ALARM_ACTIVE};
+State currentState = MAIN;
+// Variables that will survive "Power Off" (Deep Sleep)
+RTC_DATA_ATTR int pillsRemaining = 30;
+RTC_DATA_ATTR int alarmMin = 0;
+RTC_DATA_ATTR int alarmHour = 0;
+RTC_DATA_ATTR bool isRTCMode =true;
+RTC_DATA_ATTR bool alarmHasFiredToday = false;
+
+// Standard variables that reset to 0/default when waking up
+unsigned long lastUserAction = 0;
+const int SCREEN_TIMEOUT = 60000; // 30 SECS
+
+//Timers 
+unsigned long notifyStart = 0;
+bool showingPillReady = false; 
+unsigned long timerStartMillis = 0 ;
+unsigned long timerDurationMillis = 0;
+bool timerRunning = false;
+
+// Battery
+unsigned long lastBattCheck = 0;
+int currentBattPct = 0;
+
+void IRAM_ATTR readEncoderISR(){rotaryEncoder.readEncoder_ISR();}
+
+void powerOff(){
+  display.clearDisplay();
+  display.setCursor(10, 30);
+  
+  if (timerRunning){
+    // If a timer is running, we use Light Sleep to keep millis() alive
+    display.print("Timer ON");
+    display.display();
+    delay(1000);
+    display.ssd1306_command(SSD1306_DISPLAYOFF);
+    
+    esp_sleep_enable_ext0_wakeup(GPIO_NUM_25,0);
+    esp_light_sleep_start();
+    
+    lastUserAction = millis();
+  } else {
+    display.print("SHUTTING DOWN");
+    display.display();
+    delay(1000);
+    display.ssd1306_command(SSD1306_DISPLAYOFF);
+    
+    gpio_pullup_en(GPIO_NUM_25);
+    gpio_pulldown_en(GPIO_NUM_25);
+    
+    esp_sleep_enable_ext0_wakeup(GPIO_NUM_25, 0);
+    esp_deep_sleep_start();
+  } 
+}
+
+void setup(){
+ Serial.begin(115200);
+ Wire.begin(21,22);
+
+ RTCfine = rtc.begin();
+ displayOK = display.begin(SSD1306_SWITCHCAPVCC, 0x3C);
+  
+  //Check if we just woke up from sleep
+  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0){
+    Serial.println("Woke up from Power Button");
+    lastUserAction = millis();
+  }
+  btn.attachLongPressStart(powerOff);
+  
+  rotaryEncoder.begin();
+  rotaryEncoder.setup(readEncoderISR);
+  rotaryEncoder.setBoundaries(0, 59, true);
+  
+  pinMode(LIMIT_SWITCH, INPUT_PULLUP);
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(DISPENSE_BUTTON, INPUT_PULLUP);
+  
+  guardServo.attach(SERVO_PIN);
+  
+  btn.attachClick(onSingleClick);
+  btn.attachDoubleClick(onDoubleClick);
+  
+  if (displayOK){
+    display.clearDisplay();
+    display.display();
+  }
+}
+
+void loop(){
+  static unsigned long lastRTCtry = 0;
+  static unsigned long lastDisplayTry = 0;
+  static unsigned long lastDisplayUpdate = 0;
+ 
+  if (!RTCfine && ((millis() - lastRTCtry) > 2000)){
+    RTCfine = rtc.begin();
+    lastRTCtry = millis();
+  }
+
+  if (!displayOK && ((millis() - lastDisplayTry) > 2000)){
+    displayOK = display.begin(SSD1306_SWITCHCAPVCC, 0x3C);
+    lastDisplayTry = millis();
+  }
+
+  btn.tick();
+  handleRotation();
+  handleManualDispense();
+  handleLimitSwitch();
+  checkAlarmStatus();
+  
+  if (displayOK && ((millis() - lastDisplayUpdate) > 200)){
+    updateDisplay();
+    lastDisplayUpdate = millis();
+  }
+
+  // Manage Screen Power 
+  if (displayOK){
+    if ((millis() - lastUserAction) > SCREEN_TIMEOUT){
+      display.ssd1306_command(SSD1306_DISPLAYOFF); //Turn off pixels 
+    } else {
+      display.ssd1306_command(SSD1306_DISPLAYON); //Turn on pixels 
+    }
+  }
+}
+
+void onSingleClick(){
+  lastUserAction = millis();
+  if (currentState == ALARM_ACTIVE){
+  	stopAlarm();
+  } else if (currentState == MAIN){
+    currentState = SET_MIN;
+  } else if (currentState == SET_MIN){
+    currentState = SET_HOUR;
+  } else if (currentState == SET_HOUR){
+    saveSettings();
+    currentState = MAIN;
+  }
+}
+
+void saveSettings(){
+  if (!isRTCMode){
+    timerDurationMillis = (alarmHour*3600000UL) + (alarmMin*60000UL);
+    timerStartMillis = millis(); // Capture the "Start" time
+    timerRunning = true;
+  }
+}
+
+void onDoubleClick(){
+  isRTCMode = !isRTCMode;
+  timerRunning = false;
+  alarmHasFiredToday = false;
+}
+
+void checkAlarmStatus(){
+  if (isRTCMode){
+    if (!RTCfine) return;
+
+    DateTime now = rtc.now();
+    if ((now.hour() == alarmHour) && (now.minute() == alarmMin)){
+      if (!alarmHasFiredToday){
+        triggerAlarm();
+        alarmHasFiredToday = true;
+      }
+    } else {
+      alarmHasFiredToday = false;
+    }
+  } else if (timerRunning){
+    if ((millis() - timerStartMillis) >= timerDurationMillis){
+      triggerAlarm();
+    }
+  }
+}
+
+void triggerAlarm(){
+  currentState = ALARM_ACTIVE;
+  tone(BUZZER_PIN, 800);
+  delay(100);
+  tone(BUZZER_PIN, 2500);
+  
+  if (!isRTCMode){
+    timerStartMillis = millis();
+    timerRunning = true;
+  }
+}
+
+void stopAlarm(){
+  noTone(BUZZER_PIN);
+  currentState = MAIN;
+}
+
+void handleRotation(){
+  int16_t delta = rotaryEncoder.encoderChanged(); // Check the knob motion
+  if (delta != 0){
+    Serial.print("Encoder moved: "); 
+    Serial.println(delta);
+    lastUserAction = millis();
+    int direction = (delta > 0 ? 1 : -1);
+    if (currentState == SET_MIN) {
+      alarmMin = (alarmMin + direction + 60) % 60;
+    }
+    if (currentState == SET_HOUR) {
+      alarmHour = (alarmHour + direction + 24) % 24;
+    }
+  }
+}
+
+void handleLimitSwitch(){
+  static bool lastState = LOW;
+  bool currentStateSw = digitalRead(LIMIT_SWITCH);
+  if ((currentStateSw == HIGH) && (lastState == LOW)){
+    lastUserAction = millis();
+    if (pillsRemaining > 0){
+      pillsRemaining--;
+      showingPillReady = true;
+      notifyStart = millis(); // for counting the time to process infor to screen 
+    }
+  }
+  lastState = currentStateSw;
+}
+    
+void handleManualDispense(){
+  bool currentBtnState = digitalRead(DISPENSE_BUTTON);
+
+  if ((currentBtnState == LOW) && (lastBtnState == HIGH)){
+
+    if (pos == 0){
+      pos = 180;
+    } else{
+      pos = 0;
+    }
+
+    Serial.println("Button Triggered!");
+    guardServo.write(pos);
+
+    lastUserAction = millis();
+    showingPillReady = true;
+    notifyStart = millis();
+
+    delay(50);
+  }
+  lastBtnState = currentBtnState;
+}
+
+int getBatteryPercent(){
+  int rawValue = 0;
+  // Average 10 readings for stability
+  for(int i = 0; i < 10; i++){
+    rawValue += analogRead(BATTERY_PIN);
+    delay(1);
+  }
+  rawValue/=10;
+  
+  float voltage = (rawValue/4095.0)*3.3*2.0;
+  
+  int percent = map(voltage*100, 320, 420, 0, 100);
+  
+  return constrain(percent, 0, 100);
+}
+
+void drawBattery(int x, int y, int percent){
+  display.drawRect(x, y, 20, 10, SSD1306_WHITE);
+  display.drawRect(x+20, y+2, 2, 6, SSD1306_WHITE);
+  
+  int width = map(percent, 0, 100, 0, 18);
+  display.fillRect(x+1, y+1, width, 8, SSD1306_WHITE);
+}
+
+void updateDisplay(){
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  
+    if((millis()-lastBattCheck) > 5000){
+  	currentBattPct = getBatteryPercent();
+    lastBattCheck = millis();
+  }
+  drawBattery(105, 0, currentBattPct);
+  
+  display.setTextSize(1);
+  display.setCursor(0,0);
+  DateTime now;
+  bool hasTime = false;
+  
+  if (RTCfine){
+  	now = rtc.now(); 
+   // --- ADD THIS FOR DEBUGGING ---
+    char timestamp[25]; 
+    sprintf(timestamp, "%02d:%02d:%02d", now.hour(), now.minute(), now.second());
+    Serial.print("RTC Check: ");
+    Serial.println(timestamp);
+    // ------------------------------
+    hasTime = true;
+  }
+  
+  if (hasTime){
+  	const char* months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+  	display.print(months[now.month()-1]);
+  	display.print(" ");
+  	display.print(now.day());
+  }
+  
+  
+  if(showingPillReady){
+    display.setTextSize(2);
+    display.setCursor(5, 30);
+    display.print("PILL READY");
+    if ((millis() - notifyStart) > 5000){
+      showingPillReady = false;
+    }
+  } else {
+    if (currentState == MAIN){
+      display.setCursor(0,12);
+      
+      if (isRTCMode){
+        display.setTextSize(3);
+        if (hasTime){
+        // Show live rtc time 
+        	if (now.hour() < 10) display.print("0");
+        	display.print(now.hour());
+        	display.print(":");
+	
+        	if (now.minute() < 10) display.print("0");
+        	display.print(now.minute());
+        } else {
+          display.print("RTC ERR");
+        }
+       
+       } else{
+        display.setTextSize(2);
+        
+        // show the live timer count down
+        unsigned long elapsed = millis() - timerStartMillis;
+        unsigned long remainingMillis = 0;
+        if (elapsed < timerDurationMillis){
+          remainingMillis = timerDurationMillis - elapsed;
+        }
+        
+        unsigned long remainingSeconds = remainingMillis/1000UL;
+        unsigned long remainingMinutes = remainingSeconds/60UL;
+        unsigned long h = remainingMinutes / 60UL;
+        unsigned long m = remainingMinutes % 60UL;
+        unsigned long s = remainingSeconds % 60UL;
+        
+        if(h < 10) display.print("0");
+        display.print(h);
+        display.print(":");
+        if(m < 10) display.print("0");
+        display.print(m);
+        display.print(":");
+        if(s < 10) display.print("0");
+        display.print(s);
+        
+      }
+      
+      display.setTextSize(1);
+      display.setCursor(0,40);
+      display.print(isRTCMode ? "Mode: RTC":"Mode: Timer");
+       
+      display.setCursor(0,54);
+      display.print("Pills: ");
+      display.print(pillsRemaining);
+      
+    } else if ((currentState == SET_MIN) || (currentState == SET_HOUR)){
+      display.setTextSize(2);
+      display.setCursor(15,25);
+      
+      if (currentState == SET_MIN){
+        display.print("> MIN: ");
+        display.print(alarmMin);
+   	  } else {
+        display.print("> HR: ");
+        display.print(alarmHour);
+      }
+      display.setTextSize(1);
+      display.setCursor(0,54);
+      if (isRTCMode){
+        display.print("Setting RTC's Alarms...");
+      }
+      else{
+        display.print("Setting Timer's Alarms...");
+      }
+    }
+  }
+  display.display();
+}
